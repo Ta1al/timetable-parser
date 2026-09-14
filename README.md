@@ -1,6 +1,8 @@
 # Timetable Parser
 
-Parses timetable PDFs into structured JSON using positioned text from pdfplumber.
+Parses timetable PDFs into structured JSON using a camelot + pdfplumber hybrid:
+camelot supplies the page table structure where detectable, and pdfplumber word
+positions supply candidate text and room-band fallback.
 
 ## Setup
 
