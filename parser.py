@@ -288,6 +288,18 @@ def candidate_room(candidate: Candidate, rooms: list[dict]) -> str | None:
     matches = [item for item in rooms if item["page"] == candidate.page and item["region"] == candidate.region]
     if not matches:
         return None
+    matches.sort(key=lambda item: item["top"])
+    for index, item in enumerate(matches[:-1]):
+        next_item = matches[index + 1]
+        if item["top"] <= candidate.bottom <= next_item["top"] or item["top"] <= candidate.top <= next_item["top"]:
+            prev_is_lab = "lab" in item["room"].lower()
+            next_is_lab = "lab" in next_item["room"].lower()
+            if prev_is_lab and next_is_lab:
+                band_start = item["top"]
+                band_end = next_item["top"]
+                threshold = band_start + 0.4 * (band_end - band_start)
+                if candidate.bottom >= threshold or candidate.top >= threshold:
+                    return next_item["room"]
     anchor = candidate.bottom or candidate.top
     return min(matches, key=lambda item: (abs(item["top"] - anchor), item["top"]))["room"]
 
