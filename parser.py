@@ -54,6 +54,49 @@ class Candidate:
     top: float
     bottom: float
     lines: list[str]
+    complete: bool = True
+
+
+def continuation_rooms(candidates: list[Candidate], rooms: list[dict]) -> dict[tuple[int, int], str]:
+    """Find regions whose rows continue a room from the previous page."""
+    grouped: dict[tuple[int, int], list[Candidate]] = defaultdict(list)
+    for candidate in candidates:
+        if candidate.complete:
+            grouped[(candidate.page, candidate.region)].append(candidate)
+
+    result: dict[tuple[int, int], str] = {}
+    for (page, region), items in grouped.items():
+        page_rooms = [item for item in rooms if item["page"] == page and item["region"] == region]
+        if not page_rooms or not items:
+            continue
+        if max(item.bottom for item in items) >= min(item["top"] for item in page_rooms):
+            continue
+        earlier = [item for item in rooms if item["region"] == region and item["page"] < page]
+        if not earlier:
+            continue
+        last_page = max(item["page"] for item in earlier)
+        earlier = [item for item in earlier if item["page"] == last_page]
+        result[(page, region)] = max(earlier, key=lambda item: item["top"])["room"]
+    return result
+
+
+def merge_page_continuations(candidates: list[Candidate]) -> list[Candidate]:
+    """Join a session that is split across a page break to its continuation."""
+    merged: list[Candidate] = []
+    for candidate in candidates:
+        previous = merged[-1] if merged else None
+        if (
+            previous is not None
+            and not previous.complete
+            and candidate.page == previous.page + 1
+            and candidate.day == previous.day
+        ):
+            previous.lines.extend(candidate.lines)
+            previous.bottom = candidate.bottom
+            previous.complete = candidate.complete
+            continue
+        merged.append(candidate)
+    return merged
 
 
 def parse_timetable(pdf_path: str, *, resolve_truncated: bool = True, keep_truncated: bool = False) -> dict:
@@ -69,9 +112,11 @@ def parse_timetable_with_report(
     candidates, report = extract_candidates(pdf_path)
     references = unique_program_lines(line for item in candidates for line in item.lines)
     timetable: dict[str, dict[str, list[dict]]] = {}
+    merged_candidates = merge_page_continuations(candidates)
+    continued = continuation_rooms(merged_candidates, report["rooms"])
 
-    for candidate in candidates:
-        room = candidate_room(candidate, report["rooms"])
+    for candidate in merged_candidates:
+        room = continued.get((candidate.page, candidate.region)) or candidate_room(candidate, report["rooms"])
         if not room:
             report["warnings"].append({
                 "type": "unassigned_session", "page": candidate.page,
@@ -104,7 +149,12 @@ def parse_timetable_with_report(
         "warnings": len(report["warnings"]),
     }
     report["status"] = "failed" if not candidates else ("partial" if report["warnings"] else "clean")
-    return {"timestamp": datetime.now().isoformat(), "rooms": report["rooms"], **timetable}, report
+    output_rooms = [
+        {key: value for key, value in item.items() if key not in ("top_bound", "bottom_bound")}
+        for item in report["rooms"]
+    ]
+    ordered_days = {day: timetable[day] for day in DAY_NAMES if day in timetable}
+    return {"timestamp": datetime.now().isoformat(), "rooms": output_rooms, **ordered_days}, report
 
 
 def extract_candidates(pdf_path: str) -> tuple[list[Candidate], dict]:
@@ -122,6 +172,7 @@ def extract_candidates(pdf_path: str) -> tuple[list[Candidate], dict]:
             words = page.extract_words(use_text_flow=True, keep_blank_chars=False)
             lines = make_lines(words)
             headers = find_day_headers(lines)
+            row_edges = find_row_edges(page)
             for region, header in enumerate(headers, start=1):
                 next_top = headers[region]["top"] if region < len(headers) else page.height
                 day_bounds = day_boundaries(header["days"], page.width)
@@ -134,7 +185,7 @@ def extract_candidates(pdf_path: str) -> tuple[list[Candidate], dict]:
                     line for line in lines
                     if line["top"] > header["top"] + 1 and line["top"] < next_top - 1
                 ]
-                rooms = find_rooms(region_lines, day_bounds, page_number, region)
+                rooms = find_rooms(region_lines, day_bounds, page_number, region, row_edges, page.height)
                 report["rooms"].extend(rooms)
                 if not rooms:
                     report["warnings"].append({
@@ -213,6 +264,13 @@ def crop_lines(lines: list[dict], left: float, right: float) -> list[tuple[float
     return result
 
 
+def is_session_line(value: str) -> bool:
+    text = normalize_spacing(value)
+    if not text or "delete" in text.lower():
+        return False
+    return not (0xE000 <= ord(text[0]) <= 0xF8FF)
+
+
 def make_candidates(page: int, region: int, day: str, lines: list[tuple[float, str]]) -> list[Candidate]:
     result: list[Candidate] = []
     pending: list[str] = []
@@ -221,7 +279,7 @@ def make_candidates(page: int, region: int, day: str, lines: list[tuple[float, s
     previous_top: float | None = None
     for line_top, text in lines:
         text = normalize_spacing(text)
-        if not text:
+        if not is_session_line(text):
             continue
         if previous_top is not None and line_top - previous_top > ROW_GAP_THRESHOLD:
             pending = []
@@ -230,15 +288,40 @@ def make_candidates(page: int, region: int, day: str, lines: list[tuple[float, s
         pending.append(text)
         pending_bottom = line_top
         previous_top = line_top
-        if TIME_RE.search(text):
+        if TIME_RE.search(" ".join(pending)):
             result.append(Candidate(page, region, day, top, pending_bottom, pending))
             pending = []
             pending_bottom = 0.0
             previous_top = None
+    if any(re.search(r"#[A-Za-z]{2,}", line) or DEGREE_RE.match(line.strip()) for line in pending):
+        # A session can be split by a page break; keep the fragment so the
+        # next page's continuation can be stitched to it.
+        result.append(Candidate(page, region, day, top, pending_bottom, pending, complete=False))
     return result
 
 
-def find_rooms(lines: list[dict], day_bounds: dict[str, tuple[float, float]], page: int, region: int) -> list[dict]:
+def find_row_edges(page) -> list[float]:
+    """Return the horizontal table rules that separate room rows."""
+    edges = set()
+    for rect in page.rects:
+        height = rect["bottom"] - rect["top"]
+        width = rect["x1"] - rect["x0"]
+        if 0.5 < height < 1.5 and width > 60:
+            edges.add(round(rect["top"], 1))
+    for line in page.lines:
+        if abs(line["top"] - line["bottom"]) < 1.5 and line["x1"] - line["x0"] > 60:
+            edges.add(round(line["top"], 1))
+    return sorted(edges)
+
+
+def find_rooms(
+    lines: list[dict],
+    day_bounds: dict[str, tuple[float, float]],
+    page: int,
+    region: int,
+    row_edges: list[float] | None = None,
+    page_height: float = 0.0,
+) -> list[dict]:
     first_day_left = min(left for left, _ in day_bounds.values())
     left_lines = []
     for line in lines:
@@ -256,9 +339,14 @@ def find_rooms(lines: list[dict], day_bounds: dict[str, tuple[float, float]], pa
     for block in blocks:
         text = normalize_spacing(" ".join(value for _, value in block))
         if looks_like_room(text):
+            top = sum(value for value, _ in block) / len(block)
+            above = [edge for edge in (row_edges or []) if edge <= top]
+            below = [edge for edge in (row_edges or []) if edge > top]
             rooms.append({
                 "page": page, "region": region, "room": normalize_room_label(text),
-                "top": sum(value for value, _ in block) / len(block),
+                "top": top,
+                "top_bound": max(above) if above else 0.0,
+                "bottom_bound": min(below) if below else page_height,
             })
     return rooms
 
@@ -289,6 +377,9 @@ def candidate_room(candidate: Candidate, rooms: list[dict]) -> str | None:
     if not matches:
         return None
     matches.sort(key=lambda item: item["top"])
+    for item in matches:
+        if item.get("top_bound", 0.0) <= candidate.top < item.get("bottom_bound", float("inf")):
+            return item["room"]
     for index, item in enumerate(matches[:-1]):
         next_item = matches[index + 1]
         if item["top"] <= candidate.bottom <= next_item["top"] or item["top"] <= candidate.top <= next_item["top"]:
@@ -314,13 +405,49 @@ def unique_program_lines(lines: Iterable[str]) -> list[str]:
     return result
 
 
+def stitch_lines(lines: Iterable[str]) -> list[str]:
+    """Rejoin fields that the PDF wraps over several visual lines."""
+    cleaned = [normalize_spacing(line) for line in lines if is_session_line(line)]
+    stitched: list[str] = []
+    buffer = ""
+    for index, line in enumerate(cleaned):
+        buffer = f"{buffer} {line}".strip() if buffer else line
+        if is_field_complete(buffer):
+            following = cleaned[index + 1] if index + 1 < len(cleaned) else ""
+            if not re.match(r"(?i)^(semester|practical)\b", following):
+                stitched.append(buffer)
+                buffer = ""
+    if buffer:
+        stitched.append(buffer)
+    return stitched
+
+
+def is_field_complete(value: str) -> bool:
+    text = value.strip()
+    lowered = text.lower()
+    if is_combined_header(text) and re.search(r"\(\d+\)", lowered):
+        return True
+    if lowered == "practical":
+        return True
+    if "#" in text and re.search(
+        r"#[A-Za-z]{2,}[A-Za-z0-9]*\s*(?:-\s*)?(?:\d{2,}|[…])", text
+    ):
+        return True
+    if DEGREE_RE.match(text):
+        if SEMESTER_RE.search(text) or has_ellipsis(text):
+            return True
+        if SESSION_RE.search(text) and text.rstrip().endswith(")"):
+            return True
+    return bool(TIME_RE.search(text))
+
+
 def parse_cell(cell_value: str, reference_programs: Iterable[str], *, resolve_truncated: bool, keep_truncated: bool) -> list[ParsedSession]:
     lines = [
         line.strip() for line in str(cell_value or "").split("\n")
-        if line.strip() and line.strip() != "" and "delete" not in line.lower()
+        if is_session_line(line)
     ]
     sessions, current = [], []
-    for line in lines:
+    for line in stitch_lines(lines):
         current.append(line)
         if TIME_RE.search(line):
             sessions.append(current)
@@ -361,7 +488,10 @@ def split_course_line(value: str | None) -> tuple[str | None, str | None]:
     if "#" not in value:
         return value.strip(), None
     title, code = value.rsplit("#", 1)
-    return title.strip() or None, code.strip() or None
+    title = normalize_spacing(title)
+    title = re.sub(r"\b([A-Z]{2,})- (\d+)\b", r"\1-\2", title)
+    code = re.sub(r"\s*-\s*", "-", code.strip())
+    return title or None, code or None
 
 
 def has_ellipsis(value: str | None) -> bool:
